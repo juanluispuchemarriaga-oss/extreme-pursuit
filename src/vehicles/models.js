@@ -1,94 +1,17 @@
 import * as THREE from 'three';
-import { mulberry32, hashString } from '../core/util.js';
-import { BODY_DIMS } from './catalog.js';
 
-// Modelos low-poly procedurales. Sin texturas ni archivos externos.
-//
-// CONVENCIÓN: el vehículo mira a +Z, ancho en X, altura en Y, origen en el suelo y en el centro.
-//
-// Estructura devuelta por buildVehicleModel(v) (THREE.Group):
-//   userData.bodyGroup : grupo con la carrocería (para balanceo/cabeceo/inclinación de motos)
-//   userData.wheels    : [{ pivot, spin, front, radius, x, z }]
-//                        pivot.rotation.y = giro de dirección; spin.rotation.x += v / radius * dt
-//   userData.tailMat   : material de luces traseras propio (setVehicleBraking)
-//   userData.siren     : { red, blue, phase } solo en policías (updatePoliceLights)
-//   userData.dim       : { len, wid, hei }
+// Parte 1 de los modelos: constructor de geometría fusionada y carrocerías de turismo.
+// Convención: el vehículo mira a +Z, ancho en X, altura en Y, origen en el suelo y en el centro.
 
-const PI = Math.PI;
-const GLASS = '#16212c';
-const DARK = '#1b1d22';
-const TAIL_BASE = 0.5;
+export const PI = Math.PI;
+export const GLASS = '#16212c';
+export const DARK = '#1b1d22';
 
-// ---------- Recursos compartidos ----------
-const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1).toNonIndexed();
-const UNIT_CYL = new THREE.CylinderGeometry(1, 1, 1, 10, 1, false).toNonIndexed();
-const SHARED_GEO = new Set([UNIT_BOX, UNIT_CYL]);
-
-const MATS = {
-  body: new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 45, specular: 0x3a3a3a }),
-  head: new THREE.MeshLambertMaterial({ color: 0xfff1c9, emissive: 0xfff1c9, emissiveIntensity: 0.25 }),
-  wheel: new THREE.MeshLambertMaterial({ vertexColors: true }),
-  beam: new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0, blending: THREE.AdditiveBlending,
-    depthWrite: false, side: THREE.DoubleSide, fog: false, visible: false
-  }),
-  blob: new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.4, depthWrite: false })
-};
-
-function makeBeamGeometry() {
-  const g = new THREE.BufferGeometry();
-  const pos = new Float32Array([-0.6, 0.04, 0, 0.6, 0.04, 0, 4.2, 0.04, 16, -4.2, 0.04, 16]);
-  const col = new Float32Array([0.8, 0.75, 0.5, 0.8, 0.75, 0.5, 0, 0, 0, 0, 0, 0]);
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  g.setIndex([0, 1, 2, 0, 2, 3]);
-  return g;
-}
-
-const BEAM_GEO = makeBeamGeometry();
-const BLOB_GEO = new THREE.CircleGeometry(1, 14).rotateX(-PI / 2);
-SHARED_GEO.add(BEAM_GEO);
-SHARED_GEO.add(BLOB_GEO);
-
-// Llamar cuando cambie la hora del día o la calidad de sombras.
-export function setVehicleEnvironment({ night = 0, realShadows = true } = {}) {
-  MATS.head.emissiveIntensity = 0.25 + 1.0 * night;
-  MATS.beam.opacity = night * 0.55;
-  MATS.beam.visible = night > 0.03;
-  MATS.blob.opacity = realShadows ? 0.18 : 0.4;
-}
-
-export function setVehicleBraking(model, on) {
-  const m = model.userData.tailMat;
-  if (m) m.emissiveIntensity = on ? 2.0 : TAIL_BASE;
-}
-
-// Giro y rotación de las ruedas. steer en radianes (solo ruedas delanteras).
-export function animateWheels(model, speed, steer, dt) {
-  const wheels = model.userData.wheels;
-  for (let i = 0; i < wheels.length; i++) {
-    const w = wheels[i];
-    w.spin.rotation.x = (w.spin.rotation.x + (speed / w.radius) * dt) % (PI * 2);
-    if (w.front) w.pivot.rotation.y = steer;
-  }
-}
-
-export function updatePoliceLights(model, t) {
-  const s = model.userData.siren;
-  if (!s) return;
-  const on = Math.sin(t * 14 + s.phase) > 0;
-  s.red.emissiveIntensity = on ? 2.5 : 0.1;
-  s.blue.emissiveIntensity = on ? 0.1 : 2.5;
-}
-
-export function disposeVehicleModel(model) {
-  const ud = model.userData;
-  if (ud.ownGeos) for (const g of ud.ownGeos) if (!SHARED_GEO.has(g)) g.dispose();
-  if (ud.ownMats) for (const m of ud.ownMats) m.dispose();
-}
+export const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1).toNonIndexed();
+export const UNIT_CYL = new THREE.CylinderGeometry(1, 1, 1, 10, 1, false).toNonIndexed();
 
 // ---------- Constructor de geometría fusionada ----------
-class Builder {
+export class Builder {
   constructor() {
     this.layers = {};
     this._m = new THREE.Matrix4();
@@ -193,72 +116,8 @@ class Builder {
   }
 }
 
-// ---------- Ruedas ----------
-const wheelGeoCache = new Map();
-
-function wheelGeometry(r, w, rimHex) {
-  const key = r.toFixed(2) + '_' + w.toFixed(2) + '_' + rimHex;
-  let g = wheelGeoCache.get(key);
-  if (g) return g;
-  const b = new Builder();
-  b.cylX('w', '#17181c', 0, 0, 0, r, w);
-  b.cylX('w', rimHex, 0, 0, 0, r * 0.62, w * 1.04);
-  for (let i = 0; i < 3; i++) {
-    b.box('w', '#2a2c31', 0, 0, 0, w * 1.1, r * 1.18, r * 0.13, (i * PI) / 3, 0, 0);
-  }
-  g = b.geometry('w');
-  SHARED_GEO.add(g);
-  wheelGeoCache.set(key, g);
-  return g;
-}
-
-// ---------- Variaciones por vehículo ----------
-const OVERRIDES = {
-  'Limusina Imperial':     { lenMul: 1.5, color: '#15151a', accent: '#c9a227' },
-  'Taxi Metro':            { color: '#ffc300', accent: '#111111' },
-  'Ambulancia Rescate':    { color: '#f5f5f5', accent: '#d00000' },
-  'Camión de Helados':     { color: '#ffd6e8', accent: '#4cc9f0' },
-  'Autobús Urbano':        { color: '#2a9d8f', accent: '#f4f1de' },
-  'Camión Bomberos':       { color: '#c1121f', accent: '#f5f5f5' },
-  'Camión Blindado Cash':  { color: '#4a5058', accent: '#222222' },
-  'Tuk-Tuk Veloz':         { color: '#2a9d8f', accent: '#ffd60a' },
-  'Monster Truck Aplasta': { color: '#2d6a4f', accent: '#ffb703' }
-};
-
-function makeLook(v) {
-  const o = OVERRIDES[v.name] || {};
-  return Object.assign({}, v, {
-    dim: { len: v.dim.len * (o.lenMul || 1), wid: v.dim.wid, hei: v.dim.hei },
-    color: o.color || v.color,
-    accent: o.accent || v.accent
-  });
-}
-
-function chooseFeatures(v) {
-  const rng = mulberry32((v.seed ^ 0x9e3779b1) >>> 0);
-  const pickW = (arr) => arr[Math.floor(rng() * arr.length) % arr.length];
-  const cat = v.category;
-  const sporty = cat === 'super' || cat === 'race' || cat === 'sport';
-  const f = {};
-  f.spoiler = sporty ? pickW(['wing', 'wing', 'lip', 'duck', 'big', 'none'])
-    : cat === 'muscle' ? pickW(['lip', 'duck', 'none', 'none'])
-    : cat === 'sedan' ? pickW(['none', 'none', 'none', 'lip']) : 'none';
-  if (v.body === 'race') f.spoiler = 'big';
-  f.scoop = (sporty || cat === 'muscle') && rng() < 0.45;
-  f.stripes = (sporty || cat === 'muscle') ? pickW(['none', 'center', 'dual', 'side', 'center'])
-    : (rng() < 0.12 ? 'side' : 'none');
-  f.headStyle = v.engine === 'ev' ? 'strip' : pickW(['pair', 'pair', 'strip', 'quad']);
-  f.rim = pickW(['#c7ccd1', '#c7ccd1', '#222428', '#d4af37', v.accent]);
-  f.exhaust = v.engine === 'ev' ? 0 : ((sporty || cat === 'muscle') ? pickW([2, 2, 4]) : 2);
-  f.rack = (cat === 'offroad' || v.body === 'suv' || v.body === 'pickup') && rng() < 0.7;
-  f.lightbar = cat === 'offroad' && rng() < 0.6;
-  f.spare = v.body === 'suv' && cat === 'offroad';
-  if (v.police) { f.rack = false; f.lightbar = false; f.spare = false; f.spoiler = 'none'; f.stripes = 'none'; }
-  return f;
-}
-
 // ---------- Carrocerías de turismo ----------
-const CAR_SPECS = {
+export const CAR_SPECS = {
   hatch:   { r: 0.30, clr: 0.20, low: 0.46, cabL: 0.60, cabZ: -0.06, topL: 0.72, rake: 0.03, topW: 0.84, ww: 0.22 },
   sedan:   { r: 0.33, clr: 0.20, low: 0.50, cabL: 0.50, cabZ: -0.04, topL: 0.68, rake: 0.04, topW: 0.86, ww: 0.24 },
   coupe:   { r: 0.33, clr: 0.16, low: 0.50, cabL: 0.44, cabZ: -0.09, topL: 0.62, rake: 0.06, topW: 0.84, ww: 0.26 },
@@ -272,7 +131,7 @@ const CAR_SPECS = {
   monster: { r: 1.05, clr: 1.35, low: 0.45, cabL: 0.40, cabZ: 0.10,  topL: 0.80, rake: 0.03, topW: 0.88, ww: 0.90, bed: true, bw: 0.62, axles: true }
 };
 
-function buildCar(b, v, f, spec) {
+export function buildCar(b, v, f, spec) {
   const L = v.dim.len;
   const H = v.dim.hei;
   const W = v.dim.wid * (spec.bw || 1);
@@ -434,56 +293,4 @@ function buildCar(b, v, f, spec) {
     side: { x: W / 2, y: clr + lowH * 0.45, h: lowH * 0.5, z: 0, len: L * 0.5 }
   };
 }
-
-// ---------- Monoplaza de Fórmula ----------
-function buildFormula(b, v, f) {
-  const L = v.dim.len, W = v.dim.wid, H = v.dim.hei;
-  const paint = v.color, acc = v.accent;
-  const r = 0.34, ww = 0.36;
-
-  b.hull('body', paint, { wb: W * 0.34, lb: L * 0.55, zb: -L * 0.02, wt: W * 0.26, lt: L * 0.5, zt: -L * 0.02, y0: 0.12, h: 0.42 });
-  b.hull('body', paint, { wb: W * 0.22, lb: L * 0.34, zb: L * 0.33, wt: W * 0.08, lt: L * 0.2, zt: L * 0.40, y0: 0.14, h: 0.22 });
-  b.hull('body', paint, { wb: W * 0.2, lb: L * 0.3, zb: -L * 0.22, wt: W * 0.1, lt: L * 0.2, zt: -L * 0.25, y0: 0.5, h: 0.4 });
-  for (const s of [-1, 1]) b.box('body', paint, s * W * 0.26, 0.3, -L * 0.05, W * 0.18, 0.32, L * 0.3);
-  b.box('body', DARK, 0, 0.6, L * 0.04, W * 0.12, 0.1, 0.5);
-  b.box('body', DARK, 0, 0.84, L * 0.1, 0.06, 0.06, 0.5);
-  b.box('body', DARK, 0, 0.7, L * 0.2, 0.06, 0.28, 0.06);
-  // Alerones
-  b.box('body', acc, 0, 0.12, L * 0.5 - 0.1, W * 0.98, 0.05, 0.35);
-  for (const s of [-1, 1]) b.box('body', acc, s * W * 0.49, 0.2, L * 0.5 - 0.1, 0.04, 0.2, 0.36);
-  b.box('body', acc, 0, H - 0.06, -L * 0.46, W * 0.8, 0.06, 0.4);
-  for (const s of [-1, 1]) {
-    b.box('body', acc, s * W * 0.4, H - 0.14, -L * 0.46, 0.04, 0.3, 0.42);
-    b.box('body', DARK, s * W * 0.08, H * 0.7, -L * 0.45, 0.05, H * 0.5, 0.08);
-  }
-  // Brazos de suspensión
-  for (const k of [-1, 1]) b.box('body', DARK, 0, 0.3, k * L * 0.31, W * 0.9, 0.05, 0.08);
-  b.box('head', '#ffffff', 0, 0.28, L * 0.5 - 0.04, 0.16, 0.06, 0.05);
-  b.box('tail', '#ff2020', 0, H - 0.2, -L * 0.46 - 0.22, 0.3, 0.07, 0.05);
-
-  const wx = W / 2 - ww / 2;
-  return {
-    wheels: [
-      { x: wx, z: L * 0.32, r, w: ww, front: true },
-      { x: -wx, z: L * 0.32, r, w: ww, front: true },
-      { x: wx, z: -L * 0.30, r, w: ww, front: false },
-      { x: -wx, z: -L * 0.30, r, w: ww, front: false }
-    ],
-    lightZ: L / 2,
-    beamWidth: 0.7,
-    roof: { y: 0.9, z: 0, w: 0.4, l: 0.5 },
-    side: { x: W * 0.35, y: 0.3, h: 0.2, z: -L * 0.05, len: L * 0.3 }
-  };
-}
-
-// ---------- Buggy / Trophy / Dakar ----------
-function buildBuggy(b, v, f) {
-  const L = v.dim.len, W = v.dim.wid, H = v.dim.hei;
-  const paint = v.color, acc = v.accent;
-  const r = 0.42, ww = 0.4;
-
-  b.box('body', DARK, 0, 0.42, 0, W * 0.62, 0.12, L * 0.78);
-  b.hull('body', paint, { wb: W * 0.6, lb: L * 0.3, zb: L * 0.3, wt: W * 0.5, lt: L * 0.22, zt: L * 0.3, y0: 0.45, h: 0.35 });
-  b.box('body', paint, 0, 0.66, -L * 0.32, W * 0.5, 0.45, L * 0.28);
-  for (const s of [-1, 1]) b.box('body', DARK, s * W * 0.15, 0.72, -0.1, W * 0.18, 0.4, 0.3);
-  // Jaula antivue
+// FIN
