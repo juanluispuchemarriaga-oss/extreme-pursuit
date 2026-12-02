@@ -1,10 +1,12 @@
-import * as THREE from 'three';
 import { CONFIG } from '../core/config.js';
-import { clamp, lerp, damp, wrapAngle } from '../core/util.js';
+import { clamp, lerp } from '../core/util.js';
 import { bus } from '../core/events.js';
-import { animateWheels, setVehicleBraking, disposeVehicleModel } from './models.js';
+import { disposeVehicleModel } from './models.js';
+import { TUNING, PhysicsMethods } from './vehicle-physics.js';
 
 // Vehículo con física de arcade. Lo usan el jugador y la policía.
+// Este archivo tiene el estado, los daños y las colisiones; la simulación (update, motor,
+// derrapes, efectos) está en vehicle-physics.js y se añade al final de este archivo.
 //
 // Convención: forward = (sin heading, 0, cos heading). heading AUMENTA al girar a la izquierda.
 // input.steer: -1 izquierda, +1 derecha.
@@ -14,6 +16,8 @@ import { animateWheels, setVehicleBraking, disposeVehicleModel } from './models.
 //   stats  = deriveStats(...) de stats.js
 //   model  = buildVehicleModel(...) / buildPoliceModel(...) de models.js
 
+export { TUNING };
+
 export const SURFACES = {
   asphalt:  { id: 'asphalt',  grip: 1.00, drag: 1.0, accel: 1.00, marks: true,  dust: false },
   concrete: { id: 'concrete', grip: 1.00, drag: 1.0, accel: 1.00, marks: true,  dust: false },
@@ -21,25 +25,6 @@ export const SURFACES = {
   grass:    { id: 'grass',    grip: 0.68, drag: 2.0, accel: 0.80, marks: false, dust: true },
   sand:     { id: 'sand',     grip: 0.58, drag: 2.6, accel: 0.75, marks: false, dust: true }
 };
-
-export const TUNING = {
-  nitroMax: 100,
-  nitroStart: 40,
-  nitroUse: 34,            // por segundo mientras está activo
-  nitroRegen: 4,           // por segundo
-  nitroRegenDelay: 3,      // segundos sin usarlo antes de recargar
-  nitroSpeedMul: 1.35,
-  nitroAccelMul: 2.2,
-  turboAccelMul: 1.8,
-  shieldPassThrough: 0.08, // fracción del daño que atraviesa el escudo
-  fireRatio: 0.30,         // por debajo: humo
-  burnRatio: 0.15,         // por debajo: fuego
-  damageThreshold: 3.5,    // m/s de impacto que no hacen daño
-  damageScale: 0.9,
-  restitution: 0.35
-};
-
-const _surfCache = new WeakMap();
 
 // Cuánto compensa el vehículo las superficies malas (0..1).
 export function offroadAbility(def) {
@@ -53,7 +38,6 @@ export function offroadAbility(def) {
 }
 
 let NEXT_ID = 1;
-const BUBBLE_GEO = new THREE.SphereGeometry(1, 14, 10);
 
 export class Vehicle {
   constructor(opts) {
@@ -401,194 +385,43 @@ export class Vehicle {
     this._updateCircles();
     other._updateCircles();
   }
+}
 
-  // ---------- Actualización ----------
-  update(dt) {
-    this._dt = dt;
-    this.time += dt;
-    this._tickTimers(dt);
+// Añade update(), _updateEngine(), _updateEffects()... definidos en vehicle-physics.js
+Object.assign(Vehicle.prototype, PhysicsMethods);
 
-    const st = this.stats;
-    const inp = this.input;
-    const alive = !this.destroyed;
-    const ctrl = alive && this.disabled <= 0;
-    const throttleIn = ctrl ? clamp(inp.throttle, 0, 1) : 0;
-    const brake = ctrl ? clamp(inp.brake, 0, 1) : 0;
-    const steer = ctrl ? clamp(inp.steer, -1, 1) : 0;
-    const forcedSlow = ctrl ? 0 : (alive ? 3 : 6);
+// Colisión entre dos vehículos usando sus círculos. Devuelve true si hubo contacto.
+export function collideVehicles(a, b) {
+  if (a === b) return false;
+  const dx = a.x - b.x;
+  const dz = a.z - b.z;
+  const bound = a.bound + b.bound;
+  if (dx * dx + dz * dz > bound * bound) return false;
 
-    // Nitro
-    const wantNitro = ctrl && !!inp.nitro && this.nitro > 0.5;
-    if (wantNitro !== this.nitroActive) {
-      this.nitroActive = wantNitro;
-      bus.emit('vehicle:nitro', { vehicle: this, on: wantNitro });
-    }
-    if (this.nitroActive) {
-      this.nitro = Math.max(0, this.nitro - TUNING.nitroUse * dt);
-      this._nitroIdle = 0;
-    } else {
-      this._nitroIdle += dt;
-      if (this._nitroIdle > TUNING.nitroRegenDelay) {
-        this.nitro = Math.min(TUNING.nitroMax, this.nitro + TUNING.nitroRegen * dt);
+  let bestPen = 0;
+  let bnx = 0, bnz = 0, bcx = 0, bcz = 0;
+  for (let i = 0; i < a.circles.length; i++) {
+    const ca = a.circles[i];
+    for (let j = 0; j < b.circles.length; j++) {
+      const cb = b.circles[j];
+      const ddx = ca.x - cb.x;
+      const ddz = ca.z - cb.z;
+      const min = ca.r + cb.r;
+      const d2 = ddx * ddx + ddz * ddz;
+      if (d2 >= min * min) continue;
+      const d = Math.sqrt(d2);
+      const pen = min - d;
+      if (pen > bestPen) {
+        bestPen = pen;
+        if (d > 0.001) { bnx = ddx / d; bnz = ddz / d; }
+        else { bnx = dx >= 0 ? 1 : -1; bnz = 0; }
+        bcx = cb.x + bnx * cb.r;
+        bcz = cb.z + bnz * cb.r;
       }
     }
-
-    let spdMul = 1;
-    let accMul = 1;
-    if (this.boostTimer > 0) { spdMul = this.boostMul; accMul = TUNING.turboAccelMul; }
-    if (this.nitroActive) {
-      spdMul = Math.max(spdMul, TUNING.nitroSpeedMul);
-      accMul = Math.max(accMul, TUNING.nitroAccelMul);
-    }
-    const thr = this.nitroActive ? 1 : throttleIn;
-    const maxSp = st.maxSpeed * spdMul;
-    this.maxSpeedNow = maxSp;
-
-    // Descomposición de la velocidad en ejes del vehículo.
-    let sin = Math.sin(this.heading);
-    let cos = Math.cos(this.heading);
-    let vF = this.vx * sin + this.vz * cos;
-    let vL = this.vx * cos - this.vz * sin;
-    const sp = Math.hypot(this.vx, this.vz);
-    const surf = this._surf;
-
-    // Longitudinal
-    let drive = 0;
-    let slow = 0;
-    let braking = false;
-    let reversing = false;
-
-    if (thr > 0) {
-      if (vF > -0.6) {
-        const r = clamp(vF / maxSp, 0, 1.2);
-        drive += st.accel * accMul * surf.accel * thr * Math.max(0, 1 - r * r);
-      } else {
-        slow += st.brake * thr;
-      }
-    }
-    if (brake > 0) {
-      if (vF > 0.6) {
-        slow += st.brake * brake * Math.sqrt(surf.grip);
-        braking = true;
-      } else {
-        const r = clamp(-vF / Math.max(1, st.reverseMaxSpeed), 0, 1.2);
-        drive -= st.accel * 0.55 * brake * surf.accel * Math.max(0, 1 - r * r);
-        reversing = true;
-      }
-    }
-    const spAbs = Math.abs(vF);
-    slow += (1.0 + spAbs * 0.05) * surf.drag;
-    if (spAbs > maxSp) slow += (spAbs - maxSp) * 1.5;
-    slow += forcedSlow;
-
-    vF += drive * dt;
-    const dec = slow * dt;
-    if (Math.abs(vF) <= dec) vF = 0;
-    else vF -= Math.sign(vF) * dec;
-
-    // Lateral: agarre y pérdida de tracción
-    const slipRatio = sp > 2 ? Math.abs(vL) / sp : 0;
-    if (!this.sliding && slipRatio > 0.30) this.sliding = true;
-    else if (this.sliding && slipRatio < 0.14) this.sliding = false;
-
-    const spd01 = clamp(sp / maxSp, 0, 1);
-    let gripRate = (3 + 6 * (1 - st.driftBias * 0.7)) * st.gripLateral * surf.grip;
-    if (braking) gripRate *= 1 - 0.5 * brake * clamp((sp - 8) / 15, 0, 1);
-    if (thr > 0.8 && Math.abs(steer) > 0.45 && spd01 > 0.4) gripRate *= lerp(1, 0.55, st.driftBias);
-    if (this.sliding) gripRate *= 0.7;
-    if (this.isBike) gripRate *= 1.25;
-    gripRate = Math.max(1.2, gripRate);
-    vL *= Math.exp(-gripRate * dt);
-    if (this.sliding) vF *= Math.exp(-0.5 * slipRatio * dt);
-
-    // Dirección
-    const lowSpeed = clamp(sp / 3.5, 0, 1);
-    const gain = (st.turnRate * lowSpeed) / (1 + spd01 * (this.isBike ? 0.9 : 1.3));
-    const dirSign = vF >= -0.2 ? 1 : -1;
-    let target = -steer * gain * dirSign;
-    if (this.sliding) target *= 1 + 0.35 * st.driftBias;
-    const inertiaF = clamp(st.inertia, 0.15, 6);
-    let lam = lerp(14, 5, clamp((inertiaF - 0.5) / 4, 0, 1));
-    if (this.spin > 0) lam = 2.2;
-    if (this.sliding) lam *= 0.75;
-    this.yawVel = damp(this.yawVel, target, lam, dt);
-
-    // Recomposición e integración
-    this.vx = vF * sin + vL * cos;
-    this.vz = vF * cos - vL * sin;
-    const s2 = Math.hypot(this.vx, this.vz);
-    const cap = maxSp * 1.5;
-    if (s2 > cap) {
-      this.vx *= cap / s2;
-      this.vz *= cap / s2;
-    }
-    this.heading += this.yawVel * dt;
-    if (Math.abs(this.heading) > 125) this.heading = wrapAngle(this.heading);
-    this.x += this.vx * dt;
-    this.z += this.vz * dt;
-
-    this.vF = vF;
-    this.vL = vL;
-    this.speed = Math.hypot(this.vx, this.vz);
-    this.braking = braking;
-    this.reversing = reversing;
-
-    // Aceleraciones suavizadas para la inclinación visual
-    const aF = (vF - this._prevVF) / Math.max(dt, 1e-4);
-    this._prevVF = vF;
-    this.accLong = damp(this.accLong, clamp(aF, -60, 60), 8, dt);
-    this.accLat = damp(this.accLat, clamp(this.yawVel * vF, -150, 150), 8, dt);
-
-    // Datos para audio y efectos
-    this._updateEngine(dt, thr, Math.abs(vF));
-    sin = Math.sin(this.heading);
-    cos = Math.cos(this.heading);
-    this._updateSkidState(dt, thr, brake, braking, slipRatio, sp, spd01, vF, accMul, sin, cos);
-    this._updateEffects(dt, sin, cos);
-
-    this._steerIn = damp(this._steerIn, steer, 14, dt);
-    this._updateCircles();
-    this._syncModel(dt, vF, braking || reversing);
-    this._syncBubble();
-
-    if (this.destroyed) this.wreckTime += dt;
   }
-
-  _tickTimers(dt) {
-    if (this.boostTimer > 0) {
-      this.boostTimer -= dt;
-      if (this.boostTimer <= 0) { this.boostTimer = 0; this.boostMul = 1; }
-    }
-    if (this.shield > 0) this.shield = Math.max(0, this.shield - dt);
-    if (this.invuln > 0) this.invuln = Math.max(0, this.invuln - dt);
-    if (this.disabled > 0) this.disabled = Math.max(0, this.disabled - dt);
-    if (this.spin > 0) this.spin = Math.max(0, this.spin - dt);
-    if (this._hitCd > 0) this._hitCd -= dt;
-    if (this._scrapeCd > 0) this._scrapeCd -= dt;
-    if (this._shiftCd > 0) this._shiftCd -= dt;
-  }
-
-  _updateEngine(dt, thr, spAbs) {
-    const G = 6;
-    const ratio = clamp(spAbs / Math.max(1, this.stats.maxSpeed), 0, 1);
-    const pos = Math.min(G - 0.001, ratio * G * 0.98);
-    const g = Math.floor(pos);
-    if (g !== this.gear && this._shiftCd <= 0) {
-      const dir = g > this.gear ? 1 : -1;
-      if (dir > 0 && thr > 0.3) this.rpm = Math.max(0.2, this.rpm - 0.28);
-      this.gear = g;
-      this._shiftCd = 0.25;
-      bus.emit('vehicle:shift', { vehicle: this, gear: g + 1, dir });
-    }
-    const within = clamp(pos - this.gear, 0, 1);
-    const target = 0.18 + 0.82 * clamp(within * 0.8 + thr * 0.28 + (this.nitroActive ? 0.1 : 0), 0, 1);
-    this.rpm = damp(this.rpm, target, thr > 0 ? 9 : 5, dt);
-  }
-
-  _updateSkidState(dt, thr, brake, braking, slipRatio, sp, spd01, vF, accMul, sin, cos) {
-    const lockSkid = braking && brake > 0.85 ? brake * clamp((sp - 10) / 12, 0, 1) : 0;
-    const slideSkid = this.sliding ? clamp(slipRatio * 2, 0.4, 1) : 0;
-    const wheelspin = thr > 0.9 && vF < 6 && this.stats.accel * accMul * this._surf.accel > 11 ? 0.5 : 0;
-    this.skidAmount = Math.max(lockSkid > 0.55 ? lockSkid : 0, slideSkid, wheelspin);
-    this.slip = clamp(Math.max(slideSkid, lockSkid * 0.8, wheelspin), 0, 1);
-    this._lockOrSlide = lockSkid > 0.55 || slideSkid > 0
+  if (bestPen <= 0) return false;
+  a.bumpVehicle(b, bnx, bnz, bestPen, bcx, bcz);
+  return true;
+}
+// FIN
