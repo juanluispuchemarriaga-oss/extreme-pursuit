@@ -1,8 +1,10 @@
 import { CONFIG } from '../core/config.js';
 import { mulberry32, rand, pick } from '../core/util.js';
 import { BIOMES, pickBiome } from './biomes.js';
+import { FILL, CAR_COLORS } from './gen-biomes.js';
 
 // Generador de sectores. PURO: no usa THREE ni el DOM. Misma semilla = mismo sector.
+// Las manzanas de cada bioma se rellenan en gen-biomes.js.
 // Todas las coordenadas del plan son LOCALES al centro del sector (cx, cz = i*S, j*S).
 //
 // plan = {
@@ -17,8 +19,6 @@ import { BIOMES, pickBiome } from './biomes.js';
 const S = CONFIG.WORLD.CHUNK_SIZE;
 const H = S / 2;
 const PI = Math.PI;
-const CAR_COLORS = ['#d62828', '#f77f00', '#2a9d8f', '#1d70b8', '#e5e5e5', '#2b2d42', '#6a994e', '#c9c9c9', '#ffd60a'];
-const CROPS = ['#c9b458', '#7fa650', '#5f8f3f', '#a8b84a'];
 
 export function hrand(seed, a, b, salt) {
   let x = (seed ^ Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263) ^ Math.imul(salt | 0, 1274126177)) >>> 0;
@@ -124,270 +124,10 @@ export function generateChunk(seed, i, j) {
     }
   };
 
-  // ---------- Biomas ----------
-  const residential = (q) => {
-    const lw = q.w / 2, ld = q.d / 2;
-    for (let a = 0; a < 2; a++) {
-      for (let b = 0; b < 2; b++) {
-        const L = { x0: q.x0 + a * lw, x1: q.x0 + (a + 1) * lw, z0: q.z0 + b * ld, z1: q.z0 + (b + 1) * ld };
-        const roadX = q.sx > 0 ? a === 0 : a === 1;
-        const roadZ = q.sz > 0 ? b === 0 : b === 1;
-        if (rng() < 0.15) {
-          for (let k = 0; k < 2; k++) { const s = findSpot(L, 0.9, 0.9, 1); if (s) treeAt(s); }
-          continue;
-        }
-        const w = rand(rng, 7.5, 11), d = rand(rng, 7.5, 10);
-        const hx = L.x0 + 1.6 + w / 2 + rng() * Math.max(0, lw - 3.2 - w);
-        const hz = L.z0 + 1.6 + d / 2 + rng() * Math.max(0, ld - 3.2 - d);
-        plan.buildings.push({
-          x: hx, z: hz, w, d, h: rand(rng, 3.4, 4.6), y0: 0,
-          color: pick(rng, palette), roof: 'gable', roofColor: pick(rng, roofs), windows: true
-        });
-        claim(hx, hz, w / 2, d / 2, 1.2);
-        if (rng() < 0.5) {
-          if (roadX) {
-            const fx = q.sx > 0 ? L.x0 + 0.5 : L.x1 - 0.5;
-            const mid = (L.z0 + L.z1) / 2;
-            claim(fx, mid, 0.6, ld / 2, 0);
-            for (let t = L.z0 + 1.5; t < L.z1 - 0.5; t += 3) {
-              if (Math.abs(t - mid) < 4.5) continue;
-              addProp('fence', fx, t, 0);
-            }
-          }
-          if (roadZ) {
-            const fz = q.sz > 0 ? L.z0 + 0.5 : L.z1 - 0.5;
-            const mid = (L.x0 + L.x1) / 2;
-            claim(mid, fz, lw / 2, 0.6, 0);
-            for (let t = L.x0 + 1.5; t < L.x1 - 0.5; t += 3) {
-              if (Math.abs(t - mid) < 4.5) continue;
-              addProp('fence', t, fz, PI / 2);
-            }
-          }
-        }
-        const nt = 1 + Math.floor(rng() * 2);
-        for (let k = 0; k < nt; k++) { const s = findSpot(L, 0.9, 0.9, 1.2); if (s) treeAt(s); }
-        if (rng() < biome.parkedP * 2) {
-          const s = findSpot(L, 0.95, 2.2, 0.6);
-          if (s) addProp('parked', s.x, s.z, rng() < 0.5 ? 0 : PI, { color: pick(rng, CAR_COLORS) });
-        }
-      }
-    }
-  };
-
-  const commercial = (q) => {
-    if (rng() < 0.7) {
-      const bd = rand(rng, 11, 14);
-      const bw = Math.min(q.w - 2, rand(rng, 26, 34));
-      const bz = q.sz > 0 ? q.z1 - 1 - bd / 2 : q.z0 + 1 + bd / 2;
-      plan.buildings.push({
-        x: q.cx, z: bz, w: bw, d: bd, h: rand(rng, 5, 7.5), y0: 0,
-        color: pick(rng, palette), roof: 'flat', roofColor: '#666a72', windows: true
-      });
-      claim(q.cx, bz, bw / 2, bd / 2, 0.5);
-      const dir = q.sz > 0 ? 1 : -1;
-      const zNear = q.sz > 0 ? q.z0 : q.z1;
-      const zFar = bz - dir * (bd / 2 + 1.5);
-      const padD = Math.abs(zFar - zNear);
-      plan.pads.push({ x: q.cx, z: (zNear + zFar) / 2, w: q.w, d: padD, surface: 'asphalt', color: '#43464d' });
-      const gapX = q.x0 + rng() * q.w;
-      for (let zr = zNear + dir * 2.6; Math.abs(zr - zNear) + 2.4 < padD; zr += dir * 11) {
-        for (let x = q.x0 + 2; x < q.x1 - 1.5; x += 3.3) {
-          if (Math.abs(x - gapX) < 3.5) continue;
-          plan.marks.push({ x: x - 1.65, z: zr, w: 0.12, d: 4.6, color: '#dcdcdc' });
-          if (rng() < 0.55) addProp('parked', x, zr, rng() < 0.5 ? 0 : PI, { color: pick(rng, CAR_COLORS) });
-        }
-      }
-      if (padD > 10) {
-        const az = zNear + dir * 8.1;
-        addProp('pole', q.cx - 12, az, 0);
-        addProp('pole', q.cx + 12, az, PI);
-      }
-    } else {
-      for (let k = 0; k < 2; k++) {
-        const w = rand(rng, 9, 13), d = rand(rng, 8, 11);
-        const s = findSpot(q, w / 2, d / 2, 3);
-        if (s) plan.buildings.push({
-          x: s.x, z: s.z, w, d, h: rand(rng, 4, 6), y0: 0,
-          color: pick(rng, palette), roof: 'flat', roofColor: '#666a72', windows: true
-        });
-      }
-      for (let k = 0; k < 4; k++) { const s = findSpot(q, 0.9, 0.9, 1); if (s) treeAt(s); }
-      for (let k = 0; k < 2; k++) { const s = findSpot(q, 0.3, 0.3, 4); if (s) addProp('pole', s.x, s.z, 0); }
-    }
-  };
-
-  const downtown = (q) => {
-    if (rng() < 0.5) {
-      const w = Math.min(q.w - 5, rand(rng, 24, 38));
-      const d = Math.min(q.d - 5, rand(rng, 24, 38));
-      const h = rand(rng, 28, 76);
-      const x = q.cx + rand(rng, -1.5, 1.5);
-      const z = q.cz + rand(rng, -1.5, 1.5);
-      plan.buildings.push({ x, z, w, d, h, y0: 0, color: pick(rng, palette), roof: 'flat', roofColor: '#59606a', windows: true });
-      if (rng() < 0.7) {
-        plan.buildings.push({
-          x, z, w: w * 0.62, d: d * 0.62, h: rand(rng, 8, 18), y0: h,
-          color: pick(rng, palette), roof: 'flat', roofColor: '#59606a', windows: true
-        });
-      }
-      claim(x, z, w / 2, d / 2, 1);
-    } else {
-      for (let k = 0; k < 2; k++) {
-        const w = rand(rng, 16, 22), d = rand(rng, 16, 22);
-        const s = findSpot(q, w / 2, d / 2, 2.5);
-        if (s) plan.buildings.push({
-          x: s.x, z: s.z, w, d, h: rand(rng, 18, 48), y0: 0,
-          color: pick(rng, palette), roof: 'flat', roofColor: '#59606a', windows: true
-        });
-      }
-    }
-    for (let k = 0; k < 3; k++) { const s = findSpot(q, 0.9, 0.9, 1); if (s) treeAt(s); }
-  };
-
-  const industrial = (q) => {
-    // Muro perimetral con portón (a veces).
-    if (rng() < 0.5) {
-      const wx = q.sx > 0 ? q.x0 + 0.5 : q.x1 - 0.5;
-      claim(wx, q.cz, 0.6, q.d / 2, 0);
-      for (let t = q.z0 + 2; t < q.z1 - 1; t += 4) {
-        if (Math.abs(t - q.cz) < 5.5) continue;
-        addProp('wall', wx, t, 0);
-      }
-    }
-    const v = rng();
-    if (v < 0.4) {
-      const w = Math.min(q.w - 4, rand(rng, 26, 34));
-      const d = Math.min(q.d - 8, rand(rng, 16, 21));
-      const z = q.sz > 0 ? q.z1 - 1.5 - d / 2 : q.z0 + 1.5 + d / 2;
-      plan.buildings.push({
-        x: q.cx, z, w, d, h: rand(rng, 8, 11), y0: 0,
-        color: pick(rng, palette), roof: 'flat', roofColor: '#5b5f66', windows: true
-      });
-      claim(q.cx, z, w / 2, d / 2, 1.5);
-      for (let k = 0; k < 6; k++) { const s = findSpot(q, 0.6, 0.6, 0.8); if (s) addProp('crate', s.x, s.z, rng() * 1.5); }
-      for (let k = 0; k < 4; k++) { const s = findSpot(q, 0.5, 0.5, 0.8); if (s) addProp(rng() < 0.35 ? 'barrelx' : 'barrel', s.x, s.z, 0); }
-      const dm = findSpot(q, 0.9, 0.6, 1); if (dm) addProp('dumpster', dm.x, dm.z, rng() * 3);
-    } else if (v < 0.75) {
-      const rows = Math.floor(q.d / 9);
-      for (let r = 0; r < rows; r++) {
-        if (rng() < 0.3) continue;
-        const zz = q.z0 + 4.5 + r * 9;
-        const n = 2 + Math.floor(rng() * 3);
-        let xx = q.x0 + 4 + rng() * Math.max(0, q.w - n * 6.8 - 8);
-        for (let k = 0; k < n; k++) {
-          if (xx + 3 > q.x1 - 0.5) break;
-          addProp('container', xx + 3, zz, PI / 2);
-          xx += 6.8;
-        }
-      }
-      for (let k = 0; k < 3; k++) { const s = findSpot(q, 0.5, 0.5, 0.5); if (s) addProp('barrel', s.x, s.z, 0); }
-    } else {
-      const w = Math.min(q.w - 6, 20), d = Math.min(q.d - 10, 16);
-      const z = q.sz > 0 ? q.z1 - 1.5 - d / 2 : q.z0 + 1.5 + d / 2;
-      plan.buildings.push({ x: q.cx, z, w, d, h: 9, y0: 0, color: pick(rng, palette), roof: 'flat', roofColor: '#5b5f66', windows: true });
-      claim(q.cx, z, w / 2, d / 2, 1.5);
-      const c = findSpot(q, 2.2, 2.2, 1); if (c) addProp('chimney', c.x, c.z, 0);
-      const s1 = findSpot(q, 2.4, 2.4, 1.5); if (s1) addProp('silo', s1.x, s1.z, 0);
-      for (let k = 0; k < 4; k++) { const s = findSpot(q, 0.6, 0.6, 0.8); if (s) addProp('crate', s.x, s.z, rng() * 1.5); }
-      for (let k = 0; k < 2; k++) { const s = findSpot(q, 0.5, 0.5, 0.8); if (s) addProp('barrelx', s.x, s.z, 0); }
-    }
-  };
-
-  const rural = (q) => {
-    const v = rng();
-    if (v < 0.35) {
-      const bw = rand(rng, 12, 16), bd = rand(rng, 9, 12);
-      const s = findSpot(q, bw / 2, bd / 2, 2);
-      if (s) plan.buildings.push({ x: s.x, z: s.z, w: bw, d: bd, h: 5, y0: 0, color: '#a5352c', roof: 'gable', roofColor: '#6b6f76', windows: false });
-      const hw = rand(rng, 8, 10), hd = rand(rng, 7, 9);
-      const h2 = findSpot(q, hw / 2, hd / 2, 2);
-      if (h2) plan.buildings.push({ x: h2.x, z: h2.z, w: hw, d: hd, h: 3.8, y0: 0, color: pick(rng, palette), roof: 'gable', roofColor: pick(rng, roofs), windows: true });
-      const si = findSpot(q, 2.4, 2.4, 1); if (si) addProp('silo', si.x, si.z, 0);
-      const nh = 3 + Math.floor(rng() * 4);
-      for (let k = 0; k < nh; k++) { const s2 = findSpot(q, 0.8, 0.7, 0.6); if (s2) addProp('haybale', s2.x, s2.z, rng() * 3); }
-      for (let k = 0; k < 3; k++) { const s3 = findSpot(q, 0.9, 0.9, 1); if (s3) treeAt(s3); }
-    } else if (v < 0.75) {
-      const horiz = rng() < 0.5;
-      const half = horiz ? q.d / 2 - 0.5 : q.w / 2 - 0.5;
-      for (let k = 0; k < 2; k++) {
-        const off = (k === 0 ? -1 : 1) * half / 2;
-        plan.pads.push({
-          x: horiz ? q.cx : q.cx + off, z: horiz ? q.cz + off : q.cz,
-          w: horiz ? q.w - 2 : half, d: horiz ? half : q.d - 2,
-          surface: 'grass', color: pick(rng, CROPS)
-        });
-      }
-      for (let k = 0; k < 4; k++) { const s = findSpot(q, 0.9, 0.9, 1); if (s) treeAt(s); }
-    } else {
-      for (let k = 0; k < 12; k++) { const s = findSpot(q, 0.9, 0.9, 1); if (s) treeAt(s); }
-    }
-  };
-
-  const desert = (q) => {
-    if (rng() < 0.35) {
-      const w = rand(rng, 18, 30), d = rand(rng, 14, 24);
-      const px = q.x0 + w / 2 + rng() * Math.max(0, q.w - w);
-      const pz = q.z0 + d / 2 + rng() * Math.max(0, q.d - d);
-      plan.pads.push({ x: px, z: pz, w: Math.min(w, q.w), d: Math.min(d, q.d), surface: 'dirt', color: '#b58f5a' });
-    }
-    if (rng() < 0.2) {
-      const w = 8, d = 7;
-      const s = findSpot(q, w / 2, d / 2, 2);
-      if (s) {
-        plan.buildings.push({ x: s.x, z: s.z, w, d, h: 3, y0: 0, color: '#c9a36a', roof: 'flat', roofColor: '#a88458', windows: false });
-        for (let k = 0; k < 2; k++) { const c = findSpot(q, 0.6, 0.6, 0.8); if (c) addProp('crate', c.x, c.z, rng() * 1.5); }
-      }
-    }
-    const nr = 3 + Math.floor(rng() * 3);
-    for (let k = 0; k < nr; k++) {
-      const sc = 0.7 + rng() * 1.3;
-      const s = findSpot(q, sc, sc, 0.8);
-      if (s) addProp('rock', s.x, s.z, rng() * 6.28, { scale: sc });
-    }
-    const nc = 5 + Math.floor(rng() * 5);
-    for (let k = 0; k < nc; k++) {
-      const s = findSpot(q, 0.5, 0.5, 1.5);
-      if (s) addProp('cactus', s.x, s.z, rng() * 6.28, { scale: 0.8 + rng() * 0.5 });
-    }
-  };
-
-  const facility = (q) => {
-    const x0 = q.x0 + 1.5, x1 = q.x1 - 1.5, z0 = q.z0 + 1.5, z1 = q.z1 - 1.5;
-    const midX = (x0 + x1) / 2, midZ = (z0 + z1) / 2;
-    plan.pads.push({ x: midX, z: midZ, w: x1 - x0, d: z1 - z0, surface: 'concrete', color: '#6c7077' });
-    const xNear = q.sx > 0 ? x0 : x1, xFar = q.sx > 0 ? x1 : x0;
-    const zNear = q.sz > 0 ? z0 : z1, zFar = q.sz > 0 ? z1 : z0;
-    for (let t = z0 + 1.5; t < z1; t += 3) {
-      if (Math.abs(t - midZ) >= 4.5) addProp('fence', xNear, t, 0);
-      addProp('fence', xFar, t, 0);
-    }
-    for (let t = x0 + 1.5; t < x1; t += 3) {
-      if (Math.abs(t - midX) >= 4.5) addProp('fence', t, zNear, PI / 2);
-      addProp('fence', t, zFar, PI / 2);
-    }
-    const I = { x0: x0 + 3, x1: x1 - 3, z0: z0 + 3, z1: z1 - 3 };
-    const bunk = findSpot(I, 7, 5, 2);
-    if (bunk) plan.buildings.push({ x: bunk.x, z: bunk.z, w: 14, d: 10, h: 4.5, y0: 0, color: '#70786a', roof: 'flat', roofColor: '#4f5560', windows: false });
-    const hang = findSpot(I, 11, 7, 2);
-    if (hang) plan.buildings.push({ x: hang.x, z: hang.z, w: 22, d: 14, h: 8, y0: 0, color: '#8a9199', roof: 'flat', roofColor: '#4f5560', windows: false });
-    if (rng() < 0.5) {
-      const hp = findSpot(I, 7, 7, 1);
-      if (hp) {
-        plan.pads.push({ x: hp.x, z: hp.z, w: 14, d: 14, surface: 'concrete', color: '#4f545c' });
-        plan.marks.push({ x: hp.x - 2.2, z: hp.z, w: 0.8, d: 7, color: '#ffd60a' });
-        plan.marks.push({ x: hp.x + 2.2, z: hp.z, w: 0.8, d: 7, color: '#ffd60a' });
-        plan.marks.push({ x: hp.x, z: hp.z, w: 4.4, d: 0.8, color: '#ffd60a' });
-      }
-    }
-    const rd = findSpot(I, 1.2, 1.2, 1); if (rd) addProp('radar', rd.x, rd.z, 0);
-    for (let k = 0; k < 4; k++) { const s = findSpot(I, 0.6, 0.6, 0.8); if (s) addProp('crate', s.x, s.z, rng() * 1.5); }
-    for (let k = 0; k < 3; k++) { const s = findSpot(I, 0.5, 0.5, 0.8); if (s) addProp(rng() < 0.3 ? 'barrelx' : 'barrel', s.x, s.z, 0); }
-  };
-
-  const FILL = { residential, commercial, downtown, industrial, rural, desert, facility };
+  const ctx = { rng, plan, biome, palette, roofs, claim, findSpot, addProp, treeAt };
   for (const q of quads) {
     if (river && q.sz > 0) park(q);
-    else FILL[biomeId](q);
+    else FILL[biomeId](ctx, q);
   }
 
   // ---------- Decoración junto a las carreteras ----------
@@ -447,4 +187,70 @@ export function generateChunk(seed, i, j) {
       const lon = sz * (from + rng() * (to - from));
       if (axis === 'v' && river && lon > river.z0 - 6 && lon < river.z1 + 6) continue;
       const r = rng();
-      const s = rng(
+      const s = rng() < 0.5 ? -1 : 1;
+      if (r < 0.12) {
+        const count = hiway ? 3 : 2;
+        for (let k = 0; k < count; k++) put('barrier', s * (hw - 1.6 - 3 * k), lon, PI / 2);
+        for (let k = 0; k < 2; k++) {
+          put('cone', s * 0.4, lon + 3 + 3 * k, 0);
+          put('cone', s * 0.4, lon - 3 - 3 * k, 0);
+        }
+      } else if (r < 0.24) {
+        put('parked', s * (1.5 + rng() * (hw - 4)), lon, rng() * 0.8 - 0.4, { color: pick(rng, CAR_COLORS) });
+      } else if (r < 0.34) {
+        const lat0 = rand(rng, -(hw - 3), hw - 3);
+        for (let k = 0; k < 5; k++) put('cone', lat0 + rand(rng, -1.6, 1.6), lon + rand(rng, -1.6, 1.6), 0);
+      } else if (r < 0.40) {
+        const lat0 = rand(rng, -(hw - 3), hw - 3);
+        for (let k = 0; k < 3; k++) put(rng() < 0.35 ? 'barrelx' : 'barrel', lat0 + rand(rng, -1.5, 1.5), lon + rand(rng, -1.5, 1.5), 0);
+        for (let k = 0; k < 2; k++) put('crate', lat0 + rand(rng, -2, 2), lon + rand(rng, -2, 2), rng() * 1.5);
+      }
+    }
+  };
+
+  roadside('v');
+  roadside('h');
+  roadObstacles('v');
+  roadObstacles('h');
+  return plan;
+}
+
+// Devuelve una lista de errores (vacía = todo correcto).
+export function validatePlans(seed, propTypes, range = 4) {
+  const errors = [];
+  const fin = (n) => Number.isFinite(n);
+  for (let i = -range; i <= range; i++) {
+    for (let j = -range; j <= range; j++) {
+      const p = generateChunk(seed, i, j);
+      const tag = 'sector(' + i + ',' + j + ') semilla ' + seed;
+      if (p.props.length > 900) errors.push(tag + ': demasiados objetos (' + p.props.length + ')');
+      for (const b of p.buildings) {
+        if (![b.x, b.z, b.w, b.d, b.h].every(fin)) { errors.push(tag + ': edificio con valores no válidos'); continue; }
+        if (b.y0 !== 0) continue;
+        if (b.x - b.w / 2 < p.hwV && b.x + b.w / 2 > -p.hwV) errors.push(tag + ': edificio sobre la carretera vertical');
+        if (b.z - b.d / 2 < p.hwH && b.z + b.d / 2 > -p.hwH) errors.push(tag + ': edificio sobre la carretera horizontal');
+        if (Math.abs(b.x) + b.w / 2 > H - 1 || Math.abs(b.z) + b.d / 2 > H - 1) errors.push(tag + ': edificio fuera del sector');
+      }
+      for (const pad of p.pads) {
+        if (![pad.x, pad.z, pad.w, pad.d].every(fin)) errors.push(tag + ': pad no válido');
+        else if (pad.x - pad.w / 2 < p.hwV && pad.x + pad.w / 2 > -p.hwV) errors.push(tag + ': pad sobre la carretera vertical');
+        else if (pad.z - pad.d / 2 < p.hwH && pad.z + pad.d / 2 > -p.hwH) errors.push(tag + ': pad sobre la carretera horizontal');
+      }
+      for (const pr of p.props) {
+        if (!propTypes[pr.type]) { errors.push(tag + ': tipo de objeto desconocido "' + pr.type + '"'); continue; }
+        if (![pr.x, pr.z, pr.rot, pr.scale].every(fin)) { errors.push(tag + ': objeto con valores no válidos'); continue; }
+        const onV = Math.abs(pr.x) < p.hwV;
+        const onH = Math.abs(pr.z) < p.hwH;
+        if (pr.road) {
+          if (onV && !onH) { if (Math.abs(pr.z) < p.hwH + 6) errors.push(tag + ': obstáculo dentro del cruce'); }
+          else if (onH && !onV) { if (Math.abs(pr.x) < p.hwV + 6) errors.push(tag + ': obstáculo dentro del cruce'); }
+          else errors.push(tag + ': obstáculo de calzada fuera de la calzada');
+        } else if (Math.abs(pr.x) < p.hwV + 0.3 || Math.abs(pr.z) < p.hwH + 0.3) {
+          errors.push(tag + ': objeto "' + pr.type + '" sobre la carretera');
+        }
+      }
+    }
+  }
+  return errors;
+}
+// FIN
