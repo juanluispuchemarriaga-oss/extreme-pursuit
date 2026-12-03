@@ -1,31 +1,21 @@
 import * as THREE from 'three';
 import { CONFIG } from '../core/config.js';
 import { bus } from '../core/events.js';
-import { clamp, mulberry32 } from '../core/util.js';
-import { generateChunk, biomeAtChunk, validatePlans, hrand } from './generator.js';
-import { BIOMES } from './biomes.js';
+import { generateChunk, validatePlans } from './generator.js';
 import { GeoBuilder, PropSystem, PROP_TYPES } from './props.js';
-import { ColliderGrid, makeBox, makeCircle, contactCircle } from './colliders.js';
+import { ColliderGrid, contactCircle } from './colliders.js';
+import { BuildMethods } from './world-build.js';
+import { QueryMethods } from './world-query.js';
 
-// Mundo procedural: carga y descarga sectores alrededor del foco, construye sus mallas,
-// registra colisiones, destruye objetos y ofrece consultas a los demás sistemas.
+// Mundo procedural: carga y descarga sectores alrededor del foco, registra colisiones,
+// destruye objetos y ofrece consultas a los demás sistemas.
+// Las mallas se construyen en world-build.js y las consultas están en world-query.js.
 
 const S = CONFIG.WORLD.CHUNK_SIZE;
-const H = S / 2;
-const PI = Math.PI;
 const keyOf = (i, j) => i * 100003 + j;
 
-const ROAD_COLOR = { asphalt: '#3d4047', dirt: '#a8895e' };
 const DAY_WIN = new THREE.Color('#2e3d4f');
 const NIGHT_WIN = new THREE.Color('#ffd98a');
-const _mixA = new THREE.Color();
-const _mixB = new THREE.Color();
-
-function mixColor(a, b, t) {
-  _mixA.set(a);
-  _mixB.set(b);
-  return _mixA.clone().lerp(_mixB, t);
-}
 
 export class World {
   constructor(renderer, particles, opts = {}) {
@@ -145,7 +135,6 @@ export class World {
     this.flying.length = 0;
   }
 
-  // ---------- Construcción de sectores ----------
   _loadChunk(i, j) {
     const key = keyOf(i, j);
     if (this.chunks.has(key)) return;
@@ -168,227 +157,6 @@ export class World {
     this.root.remove(ch.group);
     for (const g of ch.geos) g.dispose();
     this.chunks.delete(ch.key);
-  }
-
-  _fillGround(b, p, x0, x1, z0, z1) {
-    const nx = Math.max(1, Math.round((x1 - x0) / 30));
-    const nz = Math.max(1, Math.round((z1 - z0) / 30));
-    const dx = (x1 - x0) / nx;
-    const dz = (z1 - z0) / nz;
-    for (let a = 0; a < nx; a++) {
-      for (let c = 0; c < nz; c++) {
-        const r = hrand(p.seed, p.i * 97 + a + Math.round(x0), p.j * 89 + c + Math.round(z0), 5);
-        b.flat(mixColor(p.ground.color, p.ground.alt, r), x0 + a * dx, x0 + (a + 1) * dx, z0 + c * dz, z0 + (c + 1) * dz, 0);
-      }
-    }
-  }
-
-  // Líneas de una carretera. lat = eje transversal, lon = eje de marcha.
-  _roadLines(b, axis, hw, ho, highway, surf) {
-    if (surf !== 'asphalt') return;
-    const Y = 0.035;
-    const rect = (lat0, lat1, lon0, lon1) => {
-      if (axis === 'v') b.flat('#dcdcdc', lat0, lat1, lon0, lon1, Y);
-      else b.flat('#dcdcdc', lon0, lon1, lat0, lat1, Y);
-    };
-    const rectC = (col, lat0, lat1, lon0, lon1) => {
-      if (axis === 'v') b.flat(col, lat0, lat1, lon0, lon1, Y);
-      else b.flat(col, lon0, lon1, lat0, lat1, Y);
-    };
-    for (const sg of [-1, 1]) {
-      const a = sg > 0 ? ho : -H;
-      const z = sg > 0 ? H : -ho;
-      // Bordes
-      rect(-hw + 0.3, -hw + 0.5, a, z);
-      rect(hw - 0.5, hw - 0.3, a, z);
-      if (highway) {
-        rectC('#e0b400', -0.35, -0.2, a, z);
-        rectC('#e0b400', 0.2, 0.35, a, z);
-        for (let t = ho + 2; t + 3 <= H - 1; t += 8) {
-          const l0 = sg > 0 ? t : -(t + 3);
-          const l1 = sg > 0 ? t + 3 : -t;
-          rect(-hw / 2 - 0.1, -hw / 2 + 0.1, l0, l1);
-          rect(hw / 2 - 0.1, hw / 2 + 0.1, l0, l1);
-        }
-      } else {
-        for (let t = ho + 2; t + 3 <= H - 1; t += 8) {
-          const l0 = sg > 0 ? t : -(t + 3);
-          const l1 = sg > 0 ? t + 3 : -t;
-          rectC('#e0b400', -0.12, 0.12, l0, l1);
-        }
-        // Paso de cebra
-        const c0 = ho + 1.2;
-        for (let k = -hw + 1.2; k < hw - 1; k += 1.3) {
-          const l0 = sg > 0 ? c0 : -(c0 + 2.4);
-          const l1 = sg > 0 ? c0 + 2.4 : -c0;
-          rect(k, k + 0.6, l0, l1);
-        }
-      }
-    }
-  }
-
-  _windows(gW, p, b) {
-    const y0 = b.y0 || 0;
-    const e = 0.03;
-    const hw = b.w / 2 - 1;
-    const hd = b.d / 2 - 1;
-    if (hw <= 0 || hd <= 0) return;
-    let k = 0;
-    for (let y = y0 + 1.1; y + 1.5 <= y0 + b.h - 0.6; y += 3.1, k++) {
-      const y1 = y + 1.5;
-      const L = (s) => {
-        const v = 0.3 + 0.7 * hrand(p.seed, Math.round(b.x * 7) + k * 13 + p.i * 31, Math.round(b.z * 7) + s + p.j * 17, 9 + s);
-        return new THREE.Color(v, v, v);
-      };
-      gW.vquad(L(0), b.x - hw, b.z + b.d / 2 + e, b.x + hw, b.z + b.d / 2 + e, y, y1);
-      gW.vquad(L(1), b.x + b.w / 2 + e, b.z + hd, b.x + b.w / 2 + e, b.z - hd, y, y1);
-      gW.vquad(L(2), b.x + hw, b.z - b.d / 2 - e, b.x - hw, b.z - b.d / 2 - e, y, y1);
-      gW.vquad(L(3), b.x - b.w / 2 - e, b.z - hd, b.x - b.w / 2 - e, b.z + hd, y, y1);
-    }
-  }
-
-  _buildMeshes(ch) {
-    const p = ch.plan;
-    const gG = new GeoBuilder();
-    const gB = new GeoBuilder();
-    const gW = new GeoBuilder();
-    const gA = new GeoBuilder();
-    const gL = new GeoBuilder();
-    for (const g of [gG, gB, gW, gA, gL]) g.setOffset(p.cx, p.cz);
-    const { hwV, hwH, river, tunnel } = p;
-
-    // Suelo (con hueco para el río)
-    if (river) {
-      this._fillGround(gG, p, -H, H, -H, river.z0);
-      this._fillGround(gG, p, -H, H, river.z1, H);
-      gA.flat('#2f7fb8', -H, H, river.z0, river.z1, -0.3);
-      gG.vquad('#5e5040', H, river.z1, -H, river.z1, -0.3, 0);
-    } else {
-      this._fillGround(gG, p, -H, H, -H, H);
-    }
-
-    for (const pad of p.pads) {
-      gG.flat(pad.color, pad.x - pad.w / 2, pad.x + pad.w / 2, pad.z - pad.d / 2, pad.z + pad.d / 2, 0.012);
-    }
-
-    // Carreteras (la horizontal completa; la vertical en dos tramos para no solapar)
-    gG.flat(ROAD_COLOR[p.surfH], -H, H, -hwH, hwH, 0.02);
-    gG.flat(ROAD_COLOR[p.surfV], -hwV, hwV, -H, -hwH, 0.02);
-    gG.flat(ROAD_COLOR[p.surfV], -hwV, hwV, hwH, H, 0.02);
-    this._roadLines(gG, 'v', hwV, hwH, p.highV, p.surfV);
-    this._roadLines(gG, 'h', hwH, hwV, p.highH, p.surfH);
-    for (const m of p.marks) {
-      gG.flat(m.color, m.x - m.w / 2, m.x + m.w / 2, m.z - m.d / 2, m.z + m.d / 2, 0.03);
-    }
-
-    // Puente
-    if (river) {
-      const zc = (river.z0 + river.z1) / 2;
-      const len = river.z1 - river.z0;
-      gB.box('#8d9299', 0, -0.6, zc, 2 * hwV + 0.8, 0.6, len);
-      for (const sx of [-1, 1]) {
-        gB.box('#cfd3d8', sx * (hwV + 0.25), 0, zc, 0.5, 0.9, len + 4);
-        gB.box('#aeb3b9', sx * (hwV + 0.25), 0.9, zc, 0.62, 0.12, len + 4);
-      }
-    }
-
-    // Túnel
-    if (tunnel) {
-      const zc = (tunnel.z0 + tunnel.z1) / 2;
-      const len = tunnel.z1 - tunnel.z0;
-      for (const sx of [-1, 1]) gB.box('#8e949b', sx * (hwV + 0.6), 0, zc, 1.2, 6.5, len);
-      gL.flat('#9fb0c0', -(hwV + 1.2), hwV + 1.2, tunnel.z0, tunnel.z1, 6.5);
-      gB.box('#767c84', 0, 5.2, tunnel.z0, 2 * (hwV + 1.2), 1.3, 1.0);
-      gB.box('#767c84', 0, 5.2, tunnel.z1, 2 * (hwV + 1.2), 1.3, 1.0);
-      for (let z = tunnel.z0 + 6; z < tunnel.z1 - 2; z += 12) {
-        const g = this.props.allocGlow(p.cx, p.cz + z, 5);
-        if (g >= 0) ch.glows.push(g);
-      }
-    }
-
-    // Edificios
-    for (const b of p.buildings) {
-      const y0 = b.y0 || 0;
-      gB.box(b.color, b.x, y0, b.z, b.w, b.h, b.d);
-      if (b.roof === 'gable') {
-        gB.gable(b.roofColor, b.x, y0 + b.h, b.z, b.w + 0.6, b.d + 0.6, Math.min(b.w, b.d) * 0.32, b.w >= b.d);
-      } else {
-        gB.box(b.roofColor, b.x, y0 + b.h, b.z, b.w + 0.4, 0.25, b.d + 0.4);
-      }
-      if (b.windows) this._windows(gW, p, b);
-    }
-
-    const add = (g, mat, cast, recv) => {
-      const geo = g.geometry();
-      if (!geo) return;
-      const m = new THREE.Mesh(geo, mat);
-      m.matrixAutoUpdate = false;
-      m.castShadow = cast;
-      m.receiveShadow = recv;
-      ch.group.add(m);
-      ch.geos.push(geo);
-    };
-    add(gG, this.matGround, false, true);
-    add(gB, this.matBuild, true, true);
-    add(gW, this.matWin, false, false);
-    add(gA, this.matWater, false, false);
-    add(gL, this.matGlass, false, false);
-  }
-
-  _addCollider(ch, col) {
-    col.chunk = ch.key;
-    this.grid.add(col);
-    ch.colliders.push(col);
-  }
-
-  _buildStatics(ch) {
-    const p = ch.plan;
-    for (const b of p.buildings) {
-      if ((b.y0 || 0) !== 0) continue;
-      this._addCollider(ch, makeBox(p.cx + b.x, p.cz + b.z, b.w / 2, b.d / 2, 0, { hardness: 1.1 }));
-    }
-    if (p.tunnel) {
-      const zc = p.cz + (p.tunnel.z0 + p.tunnel.z1) / 2;
-      const hz = (p.tunnel.z1 - p.tunnel.z0) / 2;
-      for (const sx of [-1, 1]) {
-        this._addCollider(ch, makeBox(p.cx + sx * (p.hwV + 0.6), zc, 0.6, hz, 0, { hardness: 1.0 }));
-      }
-    }
-    if (p.river) {
-      const zc = p.cz + (p.river.z0 + p.river.z1) / 2;
-      const hz = (p.river.z1 - p.river.z0) / 2;
-      const inner = p.hwV + 0.5;
-      const wHalf = (H - inner) / 2;
-      for (const sx of [-1, 1]) {
-        this._addCollider(ch, makeBox(p.cx + sx * (inner + wHalf), zc, wHalf, hz, 0, { hardness: 0.6 }));
-        this._addCollider(ch, makeBox(p.cx + sx * (p.hwV + 0.25), zc, 0.25, hz + 2, 0, { hardness: 0.8 }));
-      }
-    }
-  }
-
-  _buildProps(ch) {
-    const p = ch.plan;
-    for (let idx = 0; idx < p.props.length; idx++) {
-      const pr = p.props[idx];
-      if (!pr.road && pr.q > this.detail) continue;
-      const id = ch.key + ':' + idx;
-      if (this.destroyed.has(id)) continue;
-      const def = PROP_TYPES[pr.type];
-      if (!def) continue;
-      const wx = p.cx + pr.x;
-      const wz = p.cz + pr.z;
-      const slot = this.props.alloc(pr.type, wx, wz, pr.rot, pr.scale, pr.color);
-      if (slot < 0) continue;
-      const extra = {
-        def, typeId: pr.type, slot, id, hardness: def.hardness, mass: def.mass,
-        breakSpeed: def.breakSpeed
-      };
-      const col = def.shape === 'circle'
-        ? makeCircle(wx, wz, def.r * pr.scale, extra)
-        : makeBox(wx, wz, def.hx * pr.scale, def.hz * pr.scale, pr.rot, extra);
-      if (def.glow) col.glow = this.props.allocGlow(wx, wz, def.glow);
-      this._addCollider(ch, col);
-    }
   }
 
   // ---------- Colisiones ----------
@@ -528,63 +296,45 @@ export class World {
     }
   }
 
-  // ---------- Consultas ----------
-  _chunkAt(x, z) {
-    return this.chunks.get(keyOf(Math.round(x / S), Math.round(z / S))) || null;
+  dispose() {
+    this.offQuality();
+    this._unloadAll();
+    this.props.dispose();
+    this.scene.remove(this.root);
+    this.matGround.dispose();
+    this.matBuild.dispose();
+    this.matWin.dispose();
+    this.matWater.dispose();
+    this.matGlass.dispose();
   }
+}
 
-  chunkLoaded(x, z) {
-    return !!this._chunkAt(x, z);
+// Añade las construcciones de mallas (world-build.js) y las consultas (world-query.js)
+Object.assign(World.prototype, BuildMethods, QueryMethods);
+
+// Autocomprobación para el arranque. Devuelve una lista de errores (vacía = correcto).
+export function selfTestWorld() {
+  const errors = [];
+  for (const seed of [1, 987654, 20260101]) {
+    for (const e of validatePlans(seed, PROP_TYPES, 5)) errors.push(e);
   }
-
-  surfaceAt(x, z) {
-    const ch = this._chunkAt(x, z);
-    if (!ch) return 'asphalt';
-    const p = ch.plan;
-    const lx = x - p.cx;
-    const lz = z - p.cz;
-    if (Math.abs(lz) < p.hwH) return p.surfH;
-    if (Math.abs(lx) < p.hwV) return p.surfV;
-    for (let i = 0; i < p.pads.length; i++) {
-      const pd = p.pads[i];
-      if (Math.abs(lx - pd.x) < pd.w / 2 && Math.abs(lz - pd.z) < pd.d / 2) return pd.surface;
+  for (const id of Object.keys(PROP_TYPES)) {
+    const def = PROP_TYPES[id];
+    try {
+      const b = new GeoBuilder();
+      def.build(b);
+      if (b.p.length === 0) errors.push('Objeto "' + id + '": geometría vacía');
+      for (let i = 0; i < b.p.length; i++) {
+        if (!Number.isFinite(b.p[i])) { errors.push('Objeto "' + id + '": geometría con valores no válidos'); break; }
+      }
+      if (def.shape === 'circle' && !(def.r > 0)) errors.push('Objeto "' + id + '": radio no válido');
+      if (def.shape === 'box' && !(def.hx > 0 && def.hz > 0)) errors.push('Objeto "' + id + '": medidas no válidas');
+      if (def.tint && (!def.tints || def.tints.length === 0)) errors.push('Objeto "' + id + '": tint sin colores');
+      if (!(def.cap > 0)) errors.push('Objeto "' + id + '": capacidad no válida');
+    } catch (e) {
+      errors.push('Objeto "' + id + '": ' + e.message);
     }
-    return p.ground.surface;
   }
-
-  pointOnRoad(x, z) {
-    const ch = this._chunkAt(x, z);
-    if (!ch) return false;
-    const p = ch.plan;
-    return Math.abs(x - p.cx) < p.hwV || Math.abs(z - p.cz) < p.hwH;
-  }
-
-  getBiomeLabel(x, z) {
-    const id = biomeAtChunk(this.seed, Math.round(x / S), Math.round(z / S));
-    return BIOMES[id].label;
-  }
-
-  isOpen(x, z, r) {
-    const q = this._q2;
-    const out = this._out;
-    this.grid.query(x, z, r + 1, q);
-    for (let i = 0; i < q.length; i++) {
-      if (contactCircle(x, z, r, q[i], out)) return false;
-    }
-    return true;
-  }
-
-  // Distancia al primer obstáculo sólido en la dirección (dx, dz), o Infinity.
-  probe(x, z, dx, dz, dist, r) {
-    const len = Math.hypot(dx, dz) || 1;
-    const ux = dx / len;
-    const uz = dz / len;
-    for (let t = 2; t <= dist; t += 2) {
-      if (!this.isOpen(x + ux * t, z + uz * t, r)) return t;
-    }
-    return Infinity;
-  }
-
-  // Punto sobre una carretera a una distancia [minD, maxD] de (ox, oz).
-  // opts: { faceX, faceZ } orienta el vehículo hacia ese punto. Devuelve {x, z, heading} o null.
-  randomRoadPoint(rng, ox, o
+  return errors;
+}
+// FIN
